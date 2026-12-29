@@ -1,0 +1,32 @@
+# Build artifacts & compiled HIP/CUDA extensions
+build/
+*.so
+*.o
+*.a
+
+# Checkpoints, run logs, & telemetry
+*.pt
+*.pth
+*.npz
+*.csv
+!mimicduo/nn/tunableop_*.csv
+*.jsonl
+runs/
+eval_out/
+
+# Python caches, virtualenvs, & packaging
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local / temporary files
+.DS_Store
+*.tmp
+MUJOCO_LOG.TXT
+tunableop_results*.csv
