@@ -1,4 +1,4 @@
-"""Native HIP Wave32 NN extension builder & ctypes loader for ROCm (gfx1100+).
+"""Native HIP NN extension builder and ctypes loader for ROCm.
 
 Compiles `mimicduo/nn/rocm_nn_ops.cu` -> `build/libg1hip_nn_<arch>.so` lazily (or explicitly)
 and exposes zero-alloc, hipGraph-capturable C ABI wrappers. Toggleable via
@@ -68,7 +68,7 @@ def build_rocm_nn_library(*, force: bool = False, verbose: bool = False, arch: s
         "-O3",
         "-std=c++17",
         f"--offload-arch={target_arch}",
-        "-mno-wavefrontsize64",
+        # Keep the native wave size for each GPU, including Wave64 on gfx942.
         "-fgpu-flush-denormals-to-zero",
         "-fno-gpu-rdc",
         "-munsafe-fp-atomics",
@@ -260,7 +260,7 @@ def maybe_init_rocm_tunableop(device_idx: int = 0) -> bool:
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="Build MimicDuo native ROCm Wave32 NN extension")
+    parser = argparse.ArgumentParser(description="Build MimicDuo native ROCm NN extension")
     parser.add_argument("--force", action="store_true", help="Force rebuild even if up to date")
     parser.add_argument("--arch", type=str, default=None, help="Override AMDGPU target (e.g. gfx1100)")
     parser.add_argument("--quiet", action="store_true", help="Suppress build output")
