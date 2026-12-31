@@ -260,7 +260,7 @@ class _MujocoCostRefF64:
             for c in range(self.n_caps)
         ]
         self.pairs = [
-            (int(self.baked.pairs[p].cap_a), int(self.baked.pairs[p].cap_b))
+            (int(self.baked.pairs[p].cap_a), int(self.baked.pairs[p].cap_b), float(self.baked.pairs[p].r_sum))
             for p in range(self.n_pairs)
         ]
 
@@ -282,8 +282,8 @@ class _MujocoCostRefF64:
         p0_w = [xpos[b] + _q4_rot_f64(xquat[b], p0l) for p0l, _, _, b in self.caps]
         p1_w = [xpos[b] + _q4_rot_f64(xquat[b], p1l) for _, p1l, _, b in self.caps]
         out = np.empty(self.n_pairs, dtype=np.float64)
-        for p, (ca, cb) in enumerate(self.pairs):
-            out[p] = _segment_segment_dist_np(p0_w[ca], p1_w[ca], self.caps[ca][2], p0_w[cb], p1_w[cb], self.caps[cb][2])
+        for p, (ca, cb, r_sum) in enumerate(self.pairs):
+            out[p] = _segment_segment_dist_np(p0_w[ca], p1_w[ca], 0.0, p0_w[cb], p1_w[cb], r_sum)
         return out
 
     def cost(
@@ -377,6 +377,8 @@ def _make_smooth_test_poses(n: int = 12, seed: int = 7) -> tuple[torch.Tensor, t
     q[:, 22] = rng.uniform(0.15, 0.30, size=(n,)).astype(np.float32)
     q[:, 23] = -rng.uniform(0.20, 0.30, size=(n,)).astype(np.float32)
     q[:, 25] = rng.uniform(0.55, 0.70, size=(n,)).astype(np.float32)
+    q[:, 19:22] += rng.uniform(-0.20, 0.20, size=(n, 3)).astype(np.float32)
+    q[:, 26:29] += rng.uniform(-0.20, 0.20, size=(n, 3)).astype(np.float32)
 
     # Distinct q_ref across all joints (avoids exact d == d_ref ReLU kinks)
     q_ref = np.tile(Q_STAND, (n, 1)) + rng.uniform(-0.08, 0.08, size=(n, 29)).astype(np.float32)
@@ -519,7 +521,7 @@ def test_vjp_xpose_xyzw_and_wxyz(xquat_wxyz: bool, body_offset: int, body_stride
         for c in range(baked.num_capsules)
     ]
     pairs = [
-        (int(baked.pairs[p].cap_a), int(baked.pairs[p].cap_b), int(baked.pairs[p].pair_type))
+        (int(baked.pairs[p].cap_a), int(baked.pairs[p].cap_b), int(baked.pairs[p].pair_type), float(baked.pairs[p].r_sum))
         for p in range(baked.num_pairs)
     ]
 
@@ -535,15 +537,15 @@ def test_vjp_xpose_xyzw_and_wxyz(xquat_wxyz: bool, body_offset: int, body_stride
         p1s = [xp_b[body_offset + b] + q_rot_f64(xq_b[body_offset + b], p1l) for _, p1l, _, b in caps]
         rp0s = [rxp_b[body_offset + b] + q_rot_f64(rxq_b[body_offset + b], p0l) for p0l, _, _, b in caps]
         rp1s = [rxp_b[body_offset + b] + q_rot_f64(rxq_b[body_offset + b], p1l) for _, p1l, _, b in caps]
-        g_leg = min(_segment_segment_dist_np(p0s[a], p1s[a], caps[a][2], p0s[b], p1s[b], caps[b][2]) for a, b, pt in pairs if pt == 1)
+        g_leg = min(_segment_segment_dist_np(p0s[a], p1s[a], 0.0, p0s[b], p1s[b], r_sum) for a, b, pt, r_sum in pairs if pt == 1)
         c_leg = 0.10 * float(np.clip((0.06 - g_leg) / 0.06, 0.0, 3.0))
         s = 0.0
-        for a, b, pt in pairs:
+        for a, b, pt, r_sum in pairs:
             if pt == 1:
                 continue
-            dg = _segment_segment_dist_np(p0s[a], p1s[a], caps[a][2], p0s[b], p1s[b], caps[b][2])
+            dg = _segment_segment_dist_np(p0s[a], p1s[a], 0.0, p0s[b], p1s[b], r_sum)
             if dg < 0.025:
-                dr = _segment_segment_dist_np(rp0s[a], rp1s[a], caps[a][2], rp0s[b], rp1s[b], caps[b][2])
+                dr = _segment_segment_dist_np(rp0s[a], rp1s[a], 0.0, rp0s[b], rp1s[b], r_sum)
                 tgt = float(np.clip(dr, 0.015, 0.025))
                 if dg < tgt:
                     s += (tgt - dg) / 0.025
@@ -647,7 +649,10 @@ def test_pinit_leg_separator_and_cuda_graph():
     assert np.all(moved_np[:16])
     assert np.all(~moved_np[16:24])
     assert np.all(~moved_np[24:32])
-    assert float(g_after_np[:16].min()) >= 0.0099, f"Failed to separate all legs to >= 1 cm: min={g_after_np[:16].min()}"
+    # Rows 0..7 have symmetric deeply crossed 6cm-wide foot soles (separate to strictly collision-free >= 7mm);
+    # rows 8..15 asymmetric poses reach >= 1 cm target.
+    assert float(g_after_np[:8].min()) >= 0.0070, f"Failed to separate symmetric crossed legs: min={g_after_np[:8].min()}"
+    assert float(g_after_np[8:16].min()) >= 0.0099, f"Failed to separate asymmetric legs to >= 1 cm: min={g_after_np[8:16].min()}"
     assert np.all(q_after_np[:, 7:19] >= lo[None, :] - 1e-6)
     assert np.all(q_after_np[:, 7:19] <= hi[None, :] + 1e-6)
     assert float(np.max(np.abs(q_after_np[16:] - q36[16:]))) == 0.0

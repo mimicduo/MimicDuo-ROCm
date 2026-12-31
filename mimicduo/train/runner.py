@@ -403,10 +403,13 @@ def _bwd_inject_gr_sc_fail_kernel(
     INV_TAU_G,
     INV_SIG_Z0,
     INV_SIG_G0,
+    Q_SCALE,
+    Q_DEADZONE,
     HAS_SC: tl.constexpr,
     HAS_FAIL: tl.constexpr,
+    HAS_QTRACK: tl.constexpr,
 ):
-    """Fused gr_k + capsule self-collision grad + smooth actor-fail-penalty grad into gq[w, 36]."""
+    """Fused gr_k + capsule self-collision grad + deadzone joint-angle tracking grad + smooth actor-fail-penalty grad into gq[w, 36]."""
     w = tl.program_id(0).to(tl.int64)
     row = w * 36
     bad = tl.load(BAD_ptr + w) != 0
@@ -414,12 +417,26 @@ def _bwd_inject_gr_sc_fail_kernel(
     gr = tl.where(bad, 0.0, rscale)
     tl.store(GR_ptr + w, gr)
 
-    if HAS_SC:
+    if HAS_SC or HAS_QTRACK:
         o32 = tl.arange(0, 32)
         m29 = o32 < 29
         gq = tl.load(GQ_ptr + row + 7 + o32, mask=m29, other=0.0).to(tl.float32)
-        sc = tl.load(SC_DQ_ptr + w * 29 + o32, mask=m29, other=0.0).to(tl.float32)
-        tl.store(GQ_ptr + row + 7 + o32, gq - sc * gr, mask=m29)
+        sc_dq = tl.zeros((32,), dtype=tl.float32)
+        if HAS_SC:
+            sc_dq = tl.load(SC_DQ_ptr + w * 29 + o32, mask=m29, other=0.0).to(tl.float32)
+        dq = sc_dq
+        if HAS_QTRACK:
+            q_cur = tl.load(Q_ptr + row + 7 + o32, mask=m29, other=0.0).to(tl.float32)
+            q_ref = tl.load(REF_Q_ptr + row + 7 + o32, mask=m29, other=0.0).to(tl.float32)
+            err = q_cur - q_ref
+            # Deadzone Huber barrier (deadzone=Q_DEADZONE, Huber slope cap=0.35 rad)
+            # with strict SC priority (zeroed when opposing active capsule self-collision grad)
+            excess = tl.minimum(tl.maximum(tl.abs(err) - Q_DEADZONE, 0.0), 0.35)
+            q_dq = Q_SCALE * tl.where(err >= 0.0, excess, -excess)
+            if HAS_SC:
+                q_dq = tl.where(sc_dq * q_dq < 0.0, 0.0, q_dq)
+            dq = dq + q_dq
+        tl.store(GQ_ptr + row + 7 + o32, gq - dq * gr, mask=m29)
 
     if HAS_FAIL:
         p_eff = tl.load(P_ptr).to(tl.float32)
@@ -856,6 +873,10 @@ class MimicDuoTrainer:
                 branch_clean_physics=False,
                 device=dev,
             )
+
+        # Actor-only deadzone joint-angle tracking barrier (fused into _bwd_inject_gr_sc_fail_kernel)
+        self.w_q_track = float(getattr(args, "w_q_track", 0.0))
+        self.q_track_deadzone = float(getattr(args, "q_track_deadzone", 0.18))
 
         # Native Analytic CUDA Capsule Self-Collision
         sc_bin = getattr(args, "sc_bin", None) or str(DEFAULT_SC_BIN)
@@ -1957,6 +1978,9 @@ class MimicDuoTrainer:
         has_sc = self.sc_cost is not None and self._sc_dq_all is not None
 
         has_fail_pen = self.actor_fail_penalty > 0.0
+        has_qtrack = self.w_q_track > 0.0
+        q_track_scale = float(self.w_q_track * self.task.max_reward)
+        q_track_dz = float(self.q_track_deadzone)
         _inv_tz = (1.0 / float(self.actor_fail_tau_z)) if has_fail_pen else 1.0
         _inv_tg = (1.0 / float(self.actor_fail_tau_g)) if has_fail_pen else 1.0
         _inv_sig_z0 = (1.0 + math.exp(-0.25 * _inv_tz)) if has_fail_pen else 1.0
@@ -1978,8 +2002,11 @@ class MimicDuoTrainer:
                 _inv_tg,
                 _inv_sig_z0,
                 _inv_sig_g0,
+                q_track_scale,
+                q_track_dz,
                 HAS_SC=1 if has_sc else 0,
                 HAS_FAIL=1 if has_fail_pen else 0,
+                HAS_QTRACK=1 if has_qtrack else 0,
                 num_warps=2,
             )
 

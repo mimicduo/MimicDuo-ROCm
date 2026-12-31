@@ -47,6 +47,7 @@ def apply_bare_sim_overrides(args: argparse.Namespace) -> None:
     args.train_floor_friction = 1.0
     args.sc_leg_weight = 0.0
     args.sc_body_weight = 0.0
+    args.w_q_track = 0.0
     args.reset_push = 0.0
 
 
@@ -159,12 +160,24 @@ def build_argparser() -> argparse.ArgumentParser:
     g_phys.add_argument("--sc-bin", type=str, default=str(DEFAULT_SC_BIN), help="Baked native capsule self-collision binary")
     g_phys.add_argument("--sc-leg-weight", type=float, default=0.78)
     g_phys.add_argument("--sc-body-weight", type=float, default=0.102)
-    g_phys.add_argument("--sc-leg-margin", type=float, default=0.036)
+    g_phys.add_argument("--sc-leg-margin", type=float, default=0.024)
     g_phys.add_argument("--sc-body-margin", type=float, default=0.008)
     g_phys.add_argument("--sc-body-floor", type=float, default=0.0015)
     g_phys.add_argument("--sc-project-soft-limits", dest="sc_project_soft_limits", action="store_true", default=True)
     g_phys.add_argument("--no-sc-project-soft-limits", dest="sc_project_soft_limits", action="store_false")
     g_phys.add_argument("--sc-soft-limit-ratio", type=float, default=0.90)
+    g_phys.add_argument(
+        "--w-q-track",
+        type=float,
+        default=0.20,
+        help="Actor-only conflict-gated deadzone-Huber joint-angle tracking barrier weight (scaled by max_step_reward)",
+    )
+    g_phys.add_argument(
+        "--q-track-deadzone",
+        type=float,
+        default=0.18,
+        help="Joint-angle deviation deadzone [rad] below which --w-q-track is inactive",
+    )
     g_phys.add_argument("--w-action-rate", type=float, default=-0.10)
     g_phys.add_argument("--reset-push", type=float, default=0.25, help="Initial velocity perturbation probability on uncarried resets")
     g_phys.add_argument("--reset-push-size", type=float, default=1.6, help="Initial velocity perturbation magnitude multiplier")
