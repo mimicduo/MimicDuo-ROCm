@@ -766,6 +766,7 @@ def test_canonical_cli_defaults_launcher_and_eval_aliases(tmp_path: Path) -> Non
     assert a_can.iters == 35000 and a_can.exam_first_frac == 0.25 and a_can.exam_every_iters_stage2 == 1500
     assert a_can.ckpt_iters == "3950,4000,4700,6500,15000,25000,35000"
     assert a_can.tier1_tables == str(dummy_priors) and a_can.tier1_moments_share == 0.30
+    assert a_can.sc_leg_margin == 0.024 and a_can.w_q_track == 0.20 and a_can.q_track_deadzone == 0.18
 
     # 2. MMAP_DIR auto-discovery supports BOTH prior_tables.pt and tier1_tables.pt
     mmap_a = tmp_path / "mmap_prior"
@@ -828,3 +829,87 @@ def test_canonical_cli_defaults_launcher_and_eval_aliases(tmp_path: Path) -> Non
         "eval_bones_g1cuda_129k",
     ):
         assert forbidden not in ev_out, f"Unexpected NVIDIA/non-paper script {forbidden!r} in configs/eval.sh output"
+
+
+def test_deadzone_huber_qtrack_kernel_and_symmetry():
+    """Verify fused deadzone-Huber joint tracking gradient, saturation cap, Z2 symmetry, bad masking, and --bare-sim."""
+    if not torch.cuda.is_available():
+        pytest.skip("ROCm GPU required for Triton kernel verification")
+
+    from mimicduo.nn.sym import G1_JOINT_PERM, G1_JOINT_SIGN
+    from mimicduo.train.config import apply_bare_sim_overrides
+    from mimicduo.train.runner import _bwd_inject_gr_sc_fail_kernel
+
+    dev = torch.device("cuda")
+    w = 4
+    dz = 0.15
+    q_scale = 0.10
+    cap = 0.35
+    rscale = torch.tensor(1.75, dtype=torch.float32, device=dev)
+    p_zero = torch.tensor(0.0, dtype=torch.float32, device=dev)
+    bad = torch.tensor([0, 0, 1, 0], dtype=torch.uint8, device=dev)
+    sc_dq = torch.zeros((w, 29), dtype=torch.float32, device=dev)
+
+    q_ref = torch.zeros((w, 36), dtype=torch.float32, device=dev)
+    q_post = torch.zeros((w, 36), dtype=torch.float32, device=dev)
+    errs0 = torch.linspace(-1.2, 1.2, 29, device=dev)
+    errs0[0] = 0.10
+    errs0[1] = -0.14
+    errs0[2] = 0.30
+    errs0[3] = -0.40
+    errs0[4] = 1.80
+    errs0[5] = -2.50
+    q_post[0, 7:36] = errs0
+
+    perm = torch.tensor(G1_JOINT_PERM, dtype=torch.long, device=dev)
+    sign = torch.tensor(G1_JOINT_SIGN, dtype=torch.float32, device=dev)
+    q_post[1, 7:36] = errs0[perm] * sign
+    q_post[2, 7:36] = 2.0
+    q_ref[3, 7:36] = 0.4
+    q_post[3, 7:36] = 0.65
+
+    gr = torch.empty((w,), dtype=torch.float32, device=dev)
+    gq = torch.full((w, 36), 3.0, dtype=torch.float32, device=dev)
+
+    _bwd_inject_gr_sc_fail_kernel[(w,)](
+        bad, rscale, sc_dq, q_post, q_ref, p_zero, gr, gq,
+        0.25, 0.80, 1.0, 1.0, 1.0, 1.0, q_scale, dz,
+        HAS_SC=0, HAS_FAIL=0, HAS_QTRACK=1, num_warps=2,
+    )
+    torch.cuda.synchronize()
+
+    err_all = q_post[:, 7:36] - q_ref[:, 7:36]
+    excess_exp = torch.clamp(err_all.abs() - dz, min=0.0, max=cap)
+    dq_exp = q_scale * torch.where(err_all >= 0.0, excess_exp, -excess_exp)
+    gr_exp = torch.where(bad != 0, torch.zeros_like(rscale), rscale)
+    gq_exp = 3.0 - dq_exp * gr_exp.unsqueeze(-1)
+
+    assert torch.allclose(gr, gr_exp, atol=1e-6)
+    assert torch.allclose(gq[:, 7:36], gq_exp, atol=1e-6)
+    assert torch.allclose(gq[0, 7:9], torch.full((2,), 3.0, device=dev), atol=1e-7)
+    assert torch.allclose(gq[2, 7:36], torch.full((29,), 3.0, device=dev), atol=1e-7)
+    dgq0 = 3.0 - gq[0, 7:36]
+    dgq1 = 3.0 - gq[1, 7:36]
+    assert torch.allclose(dgq1, dgq0[perm] * sign, atol=1e-6)
+
+    # Strict SC priority: opposing sc_dq cancels q_dq, while aligned or zero sc_dq preserves q_dq
+    sc_conflict = torch.zeros((w, 29), dtype=torch.float32, device=dev)
+    sc_conflict[0, 2] = -0.5
+    sc_conflict[0, 3] = -0.5
+    gq_sc = torch.full((w, 36), 3.0, dtype=torch.float32, device=dev)
+    _bwd_inject_gr_sc_fail_kernel[(w,)](
+        bad, rscale, sc_conflict, q_post, q_ref, p_zero, gr, gq_sc,
+        0.25, 0.80, 1.0, 1.0, 1.0, 1.0, q_scale, dz,
+        HAS_SC=1, HAS_FAIL=0, HAS_QTRACK=1, num_warps=2,
+    )
+    torch.cuda.synchronize()
+    q_dq_gated = torch.where(sc_conflict * dq_exp < 0.0, torch.zeros_like(dq_exp), dq_exp)
+    gq_sc_exp = 3.0 - (sc_conflict + q_dq_gated) * gr_exp.unsqueeze(-1)
+    assert torch.allclose(gq_sc[:, 7:36], gq_sc_exp, atol=1e-6)
+    assert torch.allclose(gq_sc[0, 7 + 2], 3.0 - sc_conflict[0, 2] * rscale, atol=1e-6)
+    assert torch.allclose(gq_sc[0, 7 + 3], 3.0 - (sc_conflict[0, 3] + dq_exp[0, 3]) * rscale, atol=1e-6)
+
+    ap = build_argparser()
+    a_bare = ap.parse_args(["--out", "/tmp/bare_test", "--bare-sim", "--w-q-track", "1.0"])
+    apply_bare_sim_overrides(a_bare)
+    assert a_bare.w_q_track == 0.0

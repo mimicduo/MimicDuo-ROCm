@@ -110,11 +110,13 @@ exec "${UV_CMD[@]}" mimicduo/train/cli.py \
   --train-floor-friction 0.3 \
   --sc-body-floor 0.0015 \
   --sc-body-margin 0.008 \
-  --sc-leg-margin 0.036 \
+  --sc-leg-margin 0.024 \
   --sc-project-soft-limits \
   --sc-soft-limit-ratio 0.9 \
   --sc-leg-weight 0.78 \
   --sc-body-weight 0.102 \
+  --w-q-track 0.20 \
+  --q-track-deadzone 0.18 \
   --oracle-branch-frac 0.35 \
   --oracle-hard-frac 0.5 \
   --oracle-hard-frac-end 0.65 \
